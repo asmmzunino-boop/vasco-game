@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vasco Spotify Test</title>
+<style>
+:root{--bg:#0f1115;--card:#1a1d24;--line:#2a2f3a;--txt:#f2f2f2;--mut:#9aa3b2;--ok:#2ecc71;--bad:#e74c3c;--acc:#ffb703}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:16px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:16px;max-width:520px;margin-inline:auto}
+h1{font-size:20px;margin:0 0 4px}
+.sub{color:var(--mut);margin:0 0 12px;font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:14px}
+.card h2{font-size:15px;margin:0 0 10px}
+label.l{display:block;font-size:13px;color:var(--mut);margin:10px 0 4px}
+input[type=text],input[type=number]{width:100%;padding:12px;border-radius:10px;border:1px solid var(--line);background:#0f1115;color:var(--txt);font-size:16px}
+button{padding:13px 16px;border-radius:12px;border:0;font-size:16px;font-weight:600;background:var(--acc);color:#111;width:100%;margin-top:10px;cursor:pointer}
+button.sec{background:#2a2f3a;color:var(--txt)}
+button.ok{background:var(--ok)}
+.row{display:flex;gap:10px}
+.row>*{flex:1;min-width:0}
+code{background:#0f1115;padding:2px 6px;border-radius:6px;word-break:break-all;font-size:13px}
+#status{font-size:18px;font-weight:700;text-align:center;padding:10px 0}
+#result{text-align:center;min-height:1.4em}
+#log{font:12px/1.5 ui-monospace,Menlo,monospace;color:var(--mut);white-space:pre-wrap;max-height:260px;overflow:auto;margin:0}
+.dev{display:flex;align-items:center;gap:10px;padding:10px;border:1px solid var(--line);border-radius:10px;margin-top:8px}
+.hidden{display:none}
+</style>
+</head>
+<body>
+<h1>Vasco game · Spotify test</h1>
+<p class="sub">Checks that Spotify can play a song, pause at a set second, and resume on your command.</p>
+
+<div class="card" id="loginCard">
+  <h2>1 · Connect Spotify</h2>
+  <p class="sub">Add this exact address as a Redirect URI in your Spotify developer app:</p>
+  <p><code id="redir"></code></p>
+  <button class="sec" id="copy">Copy address</button>
+  <label class="l" for="cid">Client ID</label>
+  <input type="text" id="cid" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste your Client ID">
+  <button id="login">Log in with Spotify</button>
+</div>
+
+<div id="testArea" class="hidden">
+  <div class="card">
+    <h2>2 · Pick this phone</h2>
+    <p class="sub">Open the Spotify app first and play any song for a second, then come back here.</p>
+    <div id="devs"></div>
+    <button class="sec" id="findDev">Find my devices</button>
+  </div>
+
+  <div class="card">
+    <h2>3 · Test a song</h2>
+    <label class="l" for="track">Spotify song link (Share → Copy link)</label>
+    <input type="text" id="track" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://open.spotify.com/track/...">
+    <div class="row">
+      <div><label class="l" for="start">Start at (m:ss)</label><input type="text" id="start" value="0:00"></div>
+      <div><label class="l" for="stop">Pause at (m:ss)</label><input type="text" id="stop" value="0:20"></div>
+    </div>
+    <label class="l" for="lead">Pause early by (ms). Tune after the first run.</label>
+    <input type="number" id="lead" value="300" inputmode="numeric">
+    <button id="run">▶ Play, then pause automatically</button>
+  </div>
+
+  <div class="card">
+    <div id="status">Ready</div>
+    <p id="result" class="sub"></p>
+    <div id="afterPause" class="hidden">
+      <div class="row">
+        <button class="sec" id="back">↺ Back 5 s</button>
+        <button class="ok" id="resume">▶ Resume</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Call log</h2>
+  <pre id="log">Nothing yet.</pre>
+  <button class="sec hidden" id="logout">Log out</button>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const LS = {
+  get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} },
+  del: k => { try { localStorage.removeItem(k); } catch (e) {} }
+};
+const REDIRECT = location.origin + location.pathname;
+const SCOPES = 'user-read-playback-state user-modify-playback-state';
+let deviceId = LS.get('dev') || null;
+let pauseTimer = null;
+let targetMs = 0;
+let wakeLock = null;
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  const el = $('log');
+  el.textContent = '[' + t + '] ' + msg + '\n' + (el.textContent === 'Nothing yet.' ? '' : el.textContent);
+}
+function setStatus(s) { $('status').textContent = s; }
+
+/* ---------- login (PKCE) ---------- */
+function rand(n) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
+  const a = new Uint8Array(n);
+  crypto.getRandomValues(a);
+  return Array.from(a, b => chars[b % chars.length]).join('');
+}
+async function challenge(v) {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v));
+  return btoa(String.fromCharCode(...new Uint8Array(d))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+async function login() {
+  const cid = $('cid').value.trim();
+  if (!cid) { alert('Paste your Client ID first'); return; }
+  LS.set('cid', cid);
+  const verifier = rand(64), state = rand(16);
+  LS.set('verifier', verifier);
+  LS.set('state', state);
+  const p = new URLSearchParams({
+    response_type: 'code', client_id: cid, scope: SCOPES, redirect_uri: REDIRECT,
+    code_challenge_method: 'S256', code_challenge: await challenge(verifier), state
+  });
+  location.href = 'https://accounts.spotify.com/authorize?' + p;
+}
+async function tokenRequest(body) {
+  const r = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(body)
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error_description || j.error || ('HTTP ' + r.status));
+  LS.set('access', j.access_token);
+  if (j.refresh_token) LS.set('refresh', j.refresh_token);
+  LS.set('exp', String(Date.now() + (j.expires_in - 60) * 1000));
+}
+async function handleRedirect() {
+  const q = new URLSearchParams(location.search);
+  if (q.get('error')) { log('Login error: ' + q.get('error')); history.replaceState({}, '', REDIRECT); return; }
+  const code = q.get('code');
+  if (!code) return;
+  const stateOk = q.get('state') === LS.get('state');
+  history.replaceState({}, '', REDIRECT);
+  if (!stateOk) { log('Login state mismatch. Please try again.'); return; }
+  try {
+    await tokenRequest({
+      grant_type: 'authorization_code', code, redirect_uri: REDIRECT,
+      client_id: LS.get('cid'), code_verifier: LS.get('verifier')
+    });
+    log('Logged in ✔');
+  } catch (e) { log('Token error: ' + e.message); }
+}
+async function token() {
+  if (!LS.get('access')) return null;
+  if (Date.now() > Number(LS.get('exp') || 0)) {
+    try {
+      await tokenRequest({ grant_type: 'refresh_token', refresh_token: LS.get('refresh'), client_id: LS.get('cid') });
+    } catch (e) { log('Refresh failed: ' + e.message); return null; }
+  }
+  return LS.get('access');
+}
+
+/* ---------- Spotify API with a visible log ---------- */
+async function api(method, path, body) {
+  const t = await token();
+  if (!t) { const e = new Error('Not logged in'); e.status = 401; throw e; }
+  const t0 = performance.now();
+  const headers = { Authorization: 'Bearer ' + t };
+  if (body) headers['Content-Type'] = 'application/json';
+  const r = await fetch('https://api.spotify.com/v1' + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const ms = Math.round(performance.now() - t0);
+  const txt = await r.text();
+  let j = null;
+  if (txt) { try { j = JSON.parse(txt); } catch (e) {} }
+  const msg = j && j.error ? (j.error.message || '') : '';
+  log(method + ' ' + path.split('?')[0] + ' → ' + r.status + ' (' + ms + ' ms)' + (r.ok ? '' : ' ' + (msg || txt.slice(0, 120))));
+  if (!r.ok) {
+    const e = new Error(msg || ('HTTP ' + r.status));
+    e.status = r.status;
+    e.reason = j && j.error && j.error.reason;
+    throw e;
+  }
+  return j;
+}
+function hint(e) {
+  if (e.status === 404 || e.reason === 'NO_ACTIVE_DEVICE') setStatus('No active device. Open Spotify, play a song for a second, then tap "Find my devices".');
+  else if (e.status === 403) setStatus('Spotify refused this action. It needs Premium, or this action is restricted for new developer apps.');
+  else if (e.status === 401) setStatus('Please log in again.');
+  else if (e.status === 429) setStatus('Spotify says: too many requests. Wait a minute and retry.');
+  else setStatus('Error: ' + e.message);
+}
+const dq = () => deviceId ? '?device_id=' + encodeURIComponent(deviceId) : '';
+
+/* ---------- helpers ---------- */
+function parseTime(s) {
+  s = String(s).trim();
+  if (!s) return NaN;
+  if (s.includes(':')) { const [m, sec] = s.split(':'); return (Number(m) * 60 + Number(sec)) * 1000; }
+  return Number(s) * 1000;
+}
+function fmt(ms) {
+  const s = Math.max(0, ms) / 1000;
+  return Math.floor(s / 60) + ':' + (s % 60).toFixed(1).padStart(4, '0');
+}
+function trackUri(s) {
+  const m = String(s).match(/track[\/:]([A-Za-z0-9]{22})/);
+  return m ? 'spotify:track:' + m[1] : null;
+}
+
+/* ---------- devices ---------- */
+async function loadDevices() {
+  try {
+    const j = await api('GET', '/me/player/devices');
+    renderDevices((j && j.devices) || []);
+  } catch (e) { hint(e); }
+}
+function renderDevices(list) {
+  const box = $('devs');
+  box.innerHTML = '';
+  if (!list.length) {
+    const p = document.createElement('p');
+    p.className = 'sub';
+    p.textContent = 'No device found. Open the Spotify app on this phone, play any song for a second, then tap again.';
+    box.appendChild(p);
+    return;
+  }
+  list.forEach(d => {
+    const lab = document.createElement('label');
+    lab.className = 'dev';
+    const r = document.createElement('input');
+    r.type = 'radio'; r.name = 'dev'; r.value = d.id;
+    r.checked = d.id === deviceId || (!deviceId && d.is_active);
+    r.addEventListener('change', () => { deviceId = d.id; LS.set('dev', d.id); log('Device: ' + d.name); });
+    if (r.checked) { deviceId = d.id; LS.set('dev', d.id); }
+    const sp = document.createElement('span');
+    sp.textContent = d.name + ' (' + d.type + (d.is_active ? ', active' : '') + ')';
+    lab.append(r, sp);
+    box.appendChild(lab);
+  });
+}
+
+/* ---------- the test ---------- */
+async function keepAwake() {
+  try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+async function run() {
+  clearTimeout(pauseTimer);
+  $('afterPause').classList.add('hidden');
+  $('result').textContent = '';
+  const uri = trackUri($('track').value);
+  const start = parseTime($('start').value), stop = parseTime($('stop').value);
+  const lead = Number($('lead').value || 0);
+  if (!uri) { setStatus('Paste a Spotify song link first.'); return; }
+  if (isNaN(start) || isNaN(stop) || stop <= start) { setStatus('Check the start and pause times.'); return; }
+  LS.set('track', $('track').value); LS.set('start', $('start').value);
+  LS.set('stop', $('stop').value); LS.set('lead', $('lead').value);
+  keepAwake();
+  try {
+    await api('PUT', '/me/player/play' + dq(), { uris: [uri], position_ms: Math.round(start) });
+  } catch (e) { hint(e); return; }
+  targetMs = stop;
+  setStatus('▶ Playing… will pause at ' + fmt(stop));
+  pauseTimer = setTimeout(doPause, Math.max(0, (stop - start) - lead));
+}
+async function doPause() {
+  try { await api('PUT', '/me/player/pause' + dq()); } catch (e) { hint(e); return; }
+  setStatus('⏸ PAUSED. Guess the words!');
+  $('afterPause').classList.remove('hidden');
+  try {
+    await new Promise(r => setTimeout(r, 300));
+    const j = await api('GET', '/me/player');
+    if (j && j.progress_ms != null) {
+      const diff = (j.progress_ms - targetMs) / 1000;
+      $('result').textContent = 'Stopped at ' + fmt(j.progress_ms) + ' (target ' + fmt(targetMs) + '): ' + (diff >= 0 ? '+' : '') + diff.toFixed(2) + ' s';
+    }
+  } catch (e) {}
+}
+async function resume() {
+  try { await api('PUT', '/me/player/play' + dq()); } catch (e) { hint(e); return; }
+  $('afterPause').classList.add('hidden');
+  setStatus('▶ Playing on. Resumed.');
+}
+async function back5() {
+  try {
+    const j = await api('GET', '/me/player');
+    const pos = j && j.progress_ms != null ? j.progress_ms : targetMs;
+    await api('PUT', '/me/player/seek?position_ms=' + Math.max(0, Math.round(pos - 5000)) + (deviceId ? '&device_id=' + encodeURIComponent(deviceId) : ''));
+    setStatus('⏸ Moved back 5 s. Still paused.');
+  } catch (e) { hint(e); }
+}
+function logout() {
+  ['access', 'refresh', 'exp', 'verifier', 'state'].forEach(LS.del);
+  location.reload();
+}
+
+/* ---------- start ---------- */
+$('redir').textContent = REDIRECT;
+$('cid').value = LS.get('cid') || '';
+$('track').value = LS.get('track') || '';
+if (LS.get('start')) $('start').value = LS.get('start');
+if (LS.get('stop')) $('stop').value = LS.get('stop');
+if (LS.get('lead')) $('lead').value = LS.get('lead');
+$('copy').addEventListener('click', () => {
+  if (navigator.clipboard) navigator.clipboard.writeText(REDIRECT).then(() => { $('copy').textContent = 'Copied ✔'; }, () => {});
+});
+$('login').addEventListener('click', login);
+$('findDev').addEventListener('click', loadDevices);
+$('run').addEventListener('click', run);
+$('resume').addEventListener('click', resume);
+$('back').addEventListener('click', back5);
+$('logout').addEventListener('click', logout);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && $('testArea').offsetParent !== null) keepAwake(); });
+
+(async () => {
+  await handleRedirect();
+  if (LS.get('access')) {
+    $('loginCard').classList.add('hidden');
+    $('testArea').classList.remove('hidden');
+    $('logout').classList.remove('hidden');
+    loadDevices();
+  }
+})();
+</script>
+</body>
+</html>
